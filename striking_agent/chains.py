@@ -2,7 +2,7 @@ import base64
 import json
 import mimetypes
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from langchain_core.messages import SystemMessage, HumanMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
@@ -58,25 +58,33 @@ def _video_message_content(video_path: str, text: str) -> List[Dict[str, Any]]:
     ]
 
 
-def run_coarse_segmentation(video_path: str) -> CoarseSegmentation:
+def run_coarse_segmentation(video_path: str, pose_summary_json: Optional[str] = None)-> CoarseSegmentation:
     """
-    Stage 1: Ask Gemini to segment the video and assign coarse labels.
-
-    Returns a CoarseSegmentation Pydantic model.
+    Stage 1: ask Gemini to segment the video and assign coarse labels.
+    Optionally provide a compact pose summary as extra context.
     """
     base_llm = _build_llm()
 
-    # Use Gemini's native JSON schema for more reliable structured output.
     coarse_llm = base_llm.with_structured_output(
         CoarseSegmentation,
         method="json_schema",
     )
 
+    # Build the text part
+    base_text = "Analyze this video and return the coarse segmentation as JSON."
+    if pose_summary_json is not None:
+        base_text += (
+            "\n\nYou are also given a compact pose-motion summary computed by a separate tool.\n"
+            "Use this as supporting evidence to determine when strikes happen and which limb moves.\n"
+            "PoseSummary JSON:\n```json\n"
+            f"{pose_summary_json}\n```"
+        )
+
     system_msg = SystemMessage(content=COARSE_SYSTEM_PROMPT)
     human_msg = HumanMessage(
         content=_video_message_content(
             video_path,
-            "Analyze this video and return the coarse segmentation as JSON.",
+            base_text,
         )
     )
 
@@ -84,12 +92,14 @@ def run_coarse_segmentation(video_path: str) -> CoarseSegmentation:
     return result
 
 
-def run_fine_segmentation(video_path: str, coarse: CoarseSegmentation) -> FineSegmentation:
+def run_fine_segmentation(video_path: str, coarse: CoarseSegmentation, pose_summary_json: Optional[str] = None) -> FineSegmentation:
     """
-    Stage 2: Ask Gemini to refine coarse segments into fine-grained strike labels.
+    Stage 2: ask Gemini to refine coarse segments into fine-grained labels.
 
-    We embed the coarse segmentation JSON into the prompt and re-send the same
-    video as a base64 'file' part.
+    We:
+    - embed the coarse segmentation JSON into the text
+    - optionally embed pose summary JSON as extra context
+    - re-send the same video as a base64 'file' part
     """
     base_llm = _build_llm()
     fine_llm = base_llm.with_structured_output(
@@ -100,22 +110,31 @@ def run_fine_segmentation(video_path: str, coarse: CoarseSegmentation) -> FineSe
     coarse_json = coarse.model_dump()
     coarse_json_str = json.dumps(coarse_json, indent=2)
 
-    system_msg = SystemMessage(content=FINE_SYSTEM_PROMPT)
-
     human_text = f"""
         Here is the coarse segmentation for this video (as JSON):
 
         ```json
         {coarse_json_str}
-        Now return a FineSegmentation JSON for these segments.
         """.strip()
     
+    if pose_summary_json is not None:
+        human_text += (
+            "\n\nYou are also given a compact pose-motion summary from a separate pose estimation tool.\n"
+            "Use this information to reason about which limb is striking, which side (lead vs rear),\n"
+            "and whether it is a punch vs kick vs knee, etc.\n"
+            "PoseSummary JSON:\n```json\n"
+            f"{pose_summary_json}\n```"
+        )
+
+    human_text += "\n\nNow return a FineSegmentation JSON for these segments."
+
+    system_msg = SystemMessage(content=FINE_SYSTEM_PROMPT)
     human_msg = HumanMessage(
         content=_video_message_content(
             video_path,
             human_text,
-            )
         )
+    )
 
     result: FineSegmentation = fine_llm.invoke([system_msg, human_msg])
     return result
